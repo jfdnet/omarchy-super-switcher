@@ -83,16 +83,16 @@ QtObject {
 
     // 宿主热重载会先销毁再立刻重建本服务并重写同一节，所以不在销毁时同步收回按键：
     // 稍后确认插件确实不再启用，才清空该节并重载配置。
+    readonly property url restoreScriptUrl: Qt.resolvedUrl("restore-section.sh")
+
     function scheduleRestore(section) {
-        const path = root.sectionDir + "/" + section + ".lua";
-        Quickshell.execDetached(["bash", "-c",
-            "sleep 3; " +
-            "if omarchy-shell shell listPlugins 2>/dev/null | " +
-            "jq -e 'any(.[]; .id == \"io.github.jfdnet.super-switcher\" and .enabled)' >/dev/null 2>&1; " +
-            "then exit 0; fi; " +
-            "mkdir -p " + root.sectionDir + "; " +
-            "printf '%s\\n' " + root.emptySource.trim() + " > " + path + "; " +
-            "hyprctl reload"]);
+        const url = String(root.restoreScriptUrl);
+        if (url.indexOf("file:///") !== 0)
+            return;
+        const script = decodeURIComponent(url.substring(7));
+        // 路径作为参数传给脚本, 不拼进命令行; 脚本只原子替换本插件生成的那一节
+        Quickshell.execDetached(["bash", script,
+            root.sectionDir, root.sectionDir + "/" + section + ".lua"]);
     }
 
     function syncLoader() {
