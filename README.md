@@ -50,6 +50,19 @@ Replaces Omarchy's built-in workspace bar widget. Remove any standalone
 window-switcher / workspace-gallery plugins first to avoid duplicate
 shortcuts.
 
+Shortcuts need one setup step. Hyprland 0.57 only fires keybinds that were
+part of the config when it started, so the plugin writes its keybinds to
+`~/.config/hypr/super-switcher.d/keybindings.lua` and reloads the config when
+they change. Add this line to `~/.config/hypr/bindings.lua` (the plugin warns
+once per session while it is missing), then log out and back in:
+
+```lua
+dofile((os.getenv("HOME") or "") .. "/.config/hypr/super-switcher.lua")
+```
+
+Removing the plugin: `omarchy plugin remove` clears the generated keybinds;
+delete that line as well.
+
 ## Update / Remove
 
 ```bash

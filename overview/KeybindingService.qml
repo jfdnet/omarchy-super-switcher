@@ -39,9 +39,8 @@ Item {
         }
     }
 
-    // Hyprland removes runtime bindings while processing `configreloaded`.
-    // Reinstall after the reload has settled, otherwise the service can keep
-    // its old appliedMode while all plugin-owned bindings are gone.
+    // 绑定随配置文件加载(见 ConfigBinds.qml), 一次配置重载后无需重装; 这里只在外部
+    // 重载后重新核对文件与当前模式是否一致, 避免服务停留在旧的 appliedMode。
     Timer {
         id: reapplyAfterReload
         interval: 250
@@ -49,11 +48,9 @@ Item {
         onTriggered: root.applyBindings()
     }
 
-    // A runtime binding transaction can produce a configreloaded event on some
-    // Hyprland versions. Ignore that event while our own binding transaction
-    // is settling; otherwise the service can repeatedly apply the same script
-    // and starve the Quickshell event loop. Events arriving after the guard
-    // expires are genuine external reloads and still trigger reinstallation.
+    // 自己触发的配置重载同样会发出 configreloaded。守护期内忽略该事件, 否则服务会
+    // 反复进入重装流程并拖住 Quickshell 事件循环; 守护期结束后到达的才是外部重载,
+    // 仍然触发重新核对。
     Timer {
         id: bindingApplyGuard
         interval: 750
@@ -97,14 +94,10 @@ Item {
         return commands;
     }
 
-    function nativeWorkspaceNumberCommands() {
-        return root.workspaceNumberCommands(false);
-    }
-
     function bindingScript(optimized, ownerToken) {
         const commands = [
-            'hl.layer_rule({ name = "overview-instant", match = { namespace = "^quickshell:overview$" }, no_anim = true, animation = "none" })',
-            'hl.layer_rule({ name = "super-switcher-instant", match = { namespace = "^(omarchy-super-switcher|omarchy-orbit-handoff)$" }, no_anim = true, animation = "none" })',
+            'hl.layer_rule({ match = { namespace = "^quickshell:overview$" }, no_anim = true, animation = "none" })',
+            'hl.layer_rule({ match = { namespace = "^(omarchy-super-switcher|omarchy-orbit-handoff)$" }, no_anim = true, animation = "none" })',
             // These are the plugin's own expressions. Do not add unrelated
             // user shortcuts here; unbind has no owner information.
             'hl.unbind("ALT + TAB")',
@@ -130,17 +123,6 @@ Item {
             : commands.join("; ");
     }
 
-    function transitionScript(previousMode, nextMode, ownerToken) {
-        const commands = [root.bindingScript(nextMode === "legacy", ownerToken)];
-        // Only a live legacy -> system transition proves that these number
-        // bindings belong to this service. Restore the native mappings during
-        // that handoff; a fresh system-mode start must leave user mappings alone.
-        if (WorkspaceBarConfig.requiresNativeWorkspaceNumberRestore(previousMode, nextMode))
-            for (const command of root.nativeWorkspaceNumberCommands())
-                commands.push(command);
-        return commands.join("; ");
-    }
-
     function applyBindings() {
         if (root.destroying || !root.shell)
             return;
@@ -156,9 +138,11 @@ Item {
         if (root.appliedMode === mode)
             return;
         root.restoring = false;
-        root.bindingOwner = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+        // 令牌写进配置节: 同一模式每次生成相同内容, 才不会在重载后再次触发重载。
+        root.bindingOwner = "config:" + mode;
         bindingApplyGuard.restart();
-        Quickshell.execDetached(["hyprctl", "eval", root.transitionScript(root.appliedMode, mode, root.bindingOwner)]);
+        configBinds.apply("keybindings",
+            root.bindingScript(mode === "legacy", root.bindingOwner));
         root.appliedMode = mode;
     }
 
@@ -167,31 +151,14 @@ Item {
             applyBindingsTimer.restart();
     }
 
+    // 收回按键 = 清空本插件的配置节并重载配置: Omarchy 默认绑定(含用户自己的
+    // Super+数字)随配置加载恢复, 比在这里重写一份默认值更忠实。
     function restoreBindings() {
         if (root.restoring)
             return;
         root.restoring = true;
-        const ownerToken = root.bindingOwner;
-        const commands = [
-            `if _G.superSwitcherBindingOwner == "${ownerToken}" then _G.superSwitcherBindingOwner = nil`,
-            'hl.unbind("ALT + TAB")',
-            'hl.unbind("ALT + SHIFT + TAB")',
-            'hl.unbind("SUPER + SUPER_L")',
-            'hl.unbind("SUPER + SUPER_R")',
-            'hl.unbind("SUPER + TAB")',
-            'hl.unbind("SUPER + SHIFT + TAB")'
-        ];
-        if (root.appliedMode === "legacy")
-            for (const command of root.nativeWorkspaceNumberCommands())
-                commands.push(command);
-        commands.push('hl.bind("ALT + TAB", hl.dsp.window.cycle_next(), { description = "Focus on next window" })');
-        commands.push('hl.bind("ALT + SHIFT + TAB", hl.dsp.window.cycle_next({ next = false }), { description = "Focus on previous window" })');
-        commands.push('hl.bind("ALT + TAB", hl.dsp.window.bring_to_top(), { description = "Reveal active window on top" })');
-        commands.push('hl.bind("ALT + SHIFT + TAB", hl.dsp.window.bring_to_top(), { description = "Reveal active window on top" })');
-        commands.push('hl.bind("SUPER + TAB", hl.dsp.focus({ workspace = "e+1" }), { description = "Next workspace" })');
-        commands.push('hl.bind("SUPER + SHIFT + TAB", hl.dsp.focus({ workspace = "e-1" }), { description = "Previous workspace" })');
-        commands.push('end');
-        Quickshell.execDetached(["hyprctl", "eval", commands.join("; ")]);
+        bindingApplyGuard.restart();
+        configBinds.apply("keybindings", null);
     }
 
     Component.onCompleted: root.scheduleApplyBindings()
@@ -227,12 +194,18 @@ Item {
         applyBindingsTimer.stop();
         reapplyAfterReload.stop();
         bindingApplyGuard.stop();
-        root.restoreBindings();
+        // 宿主热重载会立刻重建本服务并重写同一节; 延后确认插件确实不再启用再收回按键。
+        if (root.appliedMode !== "")
+            configBinds.scheduleRestore("keybindings");
     }
     // Workspace Gallery（Super+A + 三指手势）：常驻加载，随 service 存活
     GalleryMod.Gallery {}
 
     // Arrangements：smart gaps（单窗去边距/边框）+ rounded corners（全局窗体圆角）
     ArrangementsMod.Arrangements {}
+
+    ConfigBinds {
+        id: configBinds
+    }
 
 }

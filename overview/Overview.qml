@@ -175,17 +175,32 @@ Scope {
 
     // Overview owns the state in this process. Keep Hyprland's native
     // Super+mouse operations out of the preview drag surface only while this
-    // UI is active, then restore exactly those two native operations.
+    // UI is active, then give them back.
+    // Hyprland 0.57 起运行时追加的绑定不再触发(解绑仍然生效), 所以解除守护时不在
+    // 这里重新 bind, 而是稍后重载配置, 让默认的 Super+拖动/缩放随配置回来; 等概览
+    // 收起动画结束再重载, 期间再次进入守护则取消。
     function setNativeMouseGuard(guarded) {
-        const commands = [
-            'hl.unbind("SUPER + mouse:272")',
-            'hl.unbind("SUPER + mouse:273")'
-        ];
-        if (!guarded) {
-            commands.push('hl.bind("SUPER + mouse:272", hl.dsp.window.drag(), { mouse = true, description = "Move window" })');
-            commands.push('hl.bind("SUPER + mouse:273", hl.dsp.window.resize(), { mouse = true, description = "Resize window" })');
+        if (guarded) {
+            nativeMouseRestore.stop();
+            if (overviewScope.nativeMouseGuarded)
+                return;
+            overviewScope.nativeMouseGuarded = true;
+            Quickshell.execDetached(["hyprctl", "eval",
+                'hl.unbind("SUPER + mouse:272"); hl.unbind("SUPER + mouse:273")']);
+            return;
         }
-        Quickshell.execDetached(["hyprctl", "eval", commands.join("; ")]);
+        if (!overviewScope.nativeMouseGuarded)
+            return;
+        overviewScope.nativeMouseGuarded = false;
+        nativeMouseRestore.restart();
+    }
+
+    property bool nativeMouseGuarded: false
+
+    Timer {
+        id: nativeMouseRestore
+        interval: 900
+        onTriggered: Quickshell.execDetached(["hyprctl", "reload"])
     }
 
     Connections {
@@ -195,7 +210,11 @@ Scope {
         }
     }
 
-    Component.onDestruction: overviewScope.setNativeMouseGuard(false)
+    Component.onDestruction: {
+        // 组件即将销毁, 延迟的重载不会再触发: 守护尚未交还时立刻重载把按键还回去。
+        if (overviewScope.nativeMouseGuarded || nativeMouseRestore.running)
+            Quickshell.execDetached(["hyprctl", "reload"])
+    }
 
     // Keep MRU in sync when the user switches workspaces outside of overview
     // (e.g. via Hyprland keybindings). While overview is open the MRU is frozen.
